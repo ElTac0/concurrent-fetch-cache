@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <sched.h>
 
 static pthread_mutex_t output_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -19,11 +20,6 @@ void output_event(event_context_t *ev, const char *fmt, ...) {
     fflush(stdout);
     pthread_mutex_unlock(&output_lock);
 }
-
-#define UNFINISHED(name) do { \
-    fprintf(stderr, "TODO cache.c: implement %s\n", name); \
-    exit(EXIT_FAILURE); \
-} while (0)
 
 /* ---------- Provided eviction and insertion helpers (caller holds cache lock) ---------- */
 
@@ -99,92 +95,365 @@ static int allocate_and_insert(cache_t *cache, request_t *req, size_t size,
     return 0;
 }
 
-/* ---------- Student work: synchronization and in-flight state ---------- */
+/* ---------- Student work: synchronization and in-flight state ----------
+ *
+ * Design summary
+ *
+ * One mutex (sync->lock) protects everything shared: the pool, hash index,
+ * policy list, statistics, reference bits, the in-flight table, the
+ * active-fetch counter and the shutdown flag. Cache operations are short
+ * in-memory transitions, so a single lock keeps the invariants simple and
+ * rules out lock-ordering deadlocks. The only slow operation,
+ * backing_fetch(), always runs with that lock released.
+ *
+ * Throttle (at most K fetches): a counter plus a condition variable
+ * (throttle_cv) under the same mutex, rather than a semaphore, so the
+ * "slot available" predicate and the shutdown flag are checked together
+ * atomically and shutdown can wake throttled threads with a broadcast.
+ * Releasing one slot frees room for exactly one waiter, and every throttle
+ * waiter has the same predicate, so a slot release uses signal; shutdown
+ * uses broadcast because every waiter must leave.
+ *
+ * In-flight records (single-flight per key): the fetcher registers a
+ * record for its key *before* it can release the lock (including before
+ * waiting for a throttle slot), so a later GET or PUT for that key always
+ * finds it and waits instead of starting a second fetch. Each record has
+ * its own condition variable so completing one key wakes only that key's
+ * waiters; completion broadcasts because all of them must observe the
+ * outcome. Only ACTIVE records are linked in the table: the fetcher unlinks
+ * its record when the fetch ends, so later requests can start a fresh
+ * fetch (e.g. retry after a failure) while old waiters still read the old
+ * record's saved outcome.
+ *
+ * Record lifetime: records are reference counted. The fetcher holds one
+ * reference, and every GET/PUT that waits on a record takes another before
+ * sleeping. Whoever drops the last reference destroys the condition
+ * variable and frees the record. Since the record is already unlinked by
+ * then, nobody can find it again.
+ *
+ * Shutdown: sets the flag under the lock and broadcasts throttle_cv and
+ * every active record's done_cv. All waits loop on "predicate && !shutdown",
+ * and every path checks shutdown after reacquiring the lock, so no thread
+ * starts a fetch or mutates the cache after observing it; each emits ABORT
+ * instead. A fetcher still inside backing_fetch() returns its slot and
+ * releases its record on the way out.
+ */
+
+typedef enum {
+    FETCH_ACTIVE,
+    FETCH_SUCCESS,
+    FETCH_FAILED,
+    FETCH_REJECTED,
+    FETCH_ABORTED
+} fetch_state_t;
+
+typedef struct inflight {
+    char key[KEY_BUF];
+    fetch_state_t state;
+    int refs;
+    pthread_cond_t done_cv;
+    struct inflight *next;
+} inflight_t;
 
 struct cache_sync {
-    /* TODO: Define your mutex, condition variable(s), in-flight table,
-     * active fetch counter, and shutdown flag here. */
-    int unused;
+    pthread_mutex_t lock;
+    pthread_cond_t throttle_cv;
+    inflight_t *inflight;           /* ACTIVE records only */
+    size_t active_fetches;
+    int shutdown;
 };
+
+/* All helpers below require sync->lock to be held. */
+
+static inflight_t *inflight_find(cache_sync_t *s, const char *key) {
+    for (inflight_t *r = s->inflight; r; r = r->next) {
+        if (strcmp(r->key, key) == 0)
+            return r;
+    }
+    return NULL;
+}
+
+static void inflight_unlink(cache_sync_t *s, inflight_t *rec) {
+    for (inflight_t **pp = &s->inflight; *pp; pp = &(*pp)->next) {
+        if (*pp == rec) {
+            *pp = rec->next;
+            rec->next = NULL;
+            return;
+        }
+    }
+}
+
+static void inflight_release(inflight_t *rec) {
+    if (--rec->refs == 0) {
+        pthread_cond_destroy(&rec->done_cv);
+        free(rec);
+    }
+}
+
+/* Unlink, record the terminal outcome, and wake every waiter. */
+static void inflight_finish(cache_sync_t *s, inflight_t *rec, fetch_state_t st) {
+    inflight_unlink(s, rec);
+    rec->state = st;
+    pthread_cond_broadcast(&rec->done_cv);
+}
+
+/* Wait (holding a reference) until rec is no longer active or shutdown. */
+static void inflight_wait(cache_sync_t *s, inflight_t *rec) {
+    while (rec->state == FETCH_ACTIVE && !s->shutdown)
+        pthread_cond_wait(&rec->done_cv, &s->lock);
+}
 
 /* ---------- Student work: cache lifecycle ---------- */
 
 int cache_init(cache_t *cache, size_t pool_size, size_t max_fetches,
                alloc_policy_t alloc_pol, eviction_policy_t evict_pol) {
-    /* TODO: Zero cache, initialize cache->pool via pool_init, allocate
-     * BUCKET_COUNT hash_buckets, set bucket_count, allocation_policy,
-     * eviction_policy, and max_fetches (at least 1), and allocate and
-     * initialize cache->sync. Return 0 on success or -1 on error. */
-    (void)cache;
-    (void)pool_size;
-    (void)max_fetches;
-    (void)alloc_pol;
-    (void)evict_pol;
-    UNFINISHED("cache_init");
+    memset(cache, 0, sizeof(*cache));
+
+    if (pool_init(&cache->pool, pool_size, alloc_pol) != 0)
+        return -1;
+
+    cache->hash_buckets = calloc(BUCKET_COUNT, sizeof(cache_entry_t *));
+    if (!cache->hash_buckets)
+        goto fail_pool;
+    cache->bucket_count = BUCKET_COUNT;
+    cache->allocation_policy = alloc_pol;
+    cache->eviction_policy = evict_pol;
+    cache->max_fetches = max_fetches > 0 ? max_fetches : 1;
+
+    cache_sync_t *s = calloc(1, sizeof(*s));
+    if (!s)
+        goto fail_buckets;
+    if (pthread_mutex_init(&s->lock, NULL) != 0)
+        goto fail_sync;
+    if (pthread_cond_init(&s->throttle_cv, NULL) != 0)
+        goto fail_mutex;
+    cache->sync = s;
+    return 0;
+
+fail_mutex:
+    pthread_mutex_destroy(&s->lock);
+fail_sync:
+    free(s);
+fail_buckets:
+    free(cache->hash_buckets);
+    cache->hash_buckets = NULL;
+fail_pool:
+    pool_destroy(&cache->pool);
+    return -1;
 }
 
 void cache_shutdown(cache_t *cache, event_context_t *ev) {
-    /* TODO: Under your synchronization lock, mark the cache as shutting
-     * down, emit SHUTDOWN, and broadcast to all threads waiting on the
-     * fetch throttle or any in-flight key condition variable. */
-    (void)cache;
-    (void)ev;
-    UNFINISHED("cache_shutdown");
+    cache_sync_t *s = cache->sync;
+    pthread_mutex_lock(&s->lock);
+    s->shutdown = 1;
+    output_event(ev, "SHUTDOWN req=%zu client=%d", ev->req_seq, ev->client_id);
+    pthread_cond_broadcast(&s->throttle_cv);
+    for (inflight_t *r = s->inflight; r; r = r->next)
+        pthread_cond_broadcast(&r->done_cv);
+    pthread_mutex_unlock(&s->lock);
 }
 
 void cache_destroy(cache_t *cache) {
-    /* TODO: Destroy and free all synchronization primitives and any
-     * remaining in-flight entries in cache->sync, call pool_destroy,
-     * and free cache->hash_buckets. */
-    (void)cache;
-    UNFINISHED("cache_destroy");
+    cache_sync_t *s = cache->sync;
+    if (s) {
+        /* Workers are joined before this runs, so nothing references these. */
+        inflight_t *r = s->inflight;
+        while (r) {
+            inflight_t *next = r->next;
+            pthread_cond_destroy(&r->done_cv);
+            free(r);
+            r = next;
+        }
+        pthread_cond_destroy(&s->throttle_cv);
+        pthread_mutex_destroy(&s->lock);
+        free(s);
+        cache->sync = NULL;
+    }
+    pool_destroy(&cache->pool);
+    free(cache->hash_buckets);
+    cache->hash_buckets = NULL;
 }
 
 /* ---------- Student work: GET request handler ---------- */
 
 void handle_get(cache_t *cache, request_t *req, event_context_t *ev) {
-    /* TODO: Under your cache lock:
-     * 1. If shutting down, emit ABORT and return.
-     * 2. Fast path: if index_find locates req->key, set reference_bit = 1,
-     *    increment hits, emit HIT, unlock, and return.
-     * 3. Coalesced path: if req->key is already in flight, emit
-     *    COALESCED_WAIT and wait on its condition variable until the fetch
-     *    completes or shutdown occurs. Then emit ABORT (on shutdown),
-     *    COALESCED_HIT (and increment coalesced_hits / set reference_bit),
-     *    or COALESCED_FAIL (if the fetch failed or was rejected).
-     * 4. Fetcher path: increment misses, emit MISS, register req->key as
-     *    in-flight, and wait on the throttle condition variable while
-     *    active_fetches >= cache->max_fetches (checking for shutdown).
-     *    Once a slot is claimed, increment active_fetches and fetches,
-     *    update peak_fetches, emit FETCH_START, and UNLOCK the cache
-     *    before calling backing_fetch(req->key, &fetched_size).
-     *    Re-lock after backing_fetch returns, decrement active_fetches,
-     *    signal the throttle CV, unlink the in-flight entry, handle
-     *    shutdown (ABORT), fetch failure (FETCH_FAIL + fetch_fails++), or
-     *    success (FETCH_DONE + size check: REJECT + rejects++ if 0 or
-     *    > pool.size - HEADER_SIZE, else allocate_and_insert), broadcast
-     *    to coalesced waiters, and unlock. */
-    (void)cache;
-    (void)req;
-    (void)ev;
-    (void)allocate_and_insert;
-    UNFINISHED("handle_get");
+    cache_sync_t *s = cache->sync;
+    pthread_mutex_lock(&s->lock);
+
+    if (s->shutdown) {
+        output_event(ev, "ABORT req=%zu client=%d key=%s",
+                     ev->req_seq, ev->client_id, req->key);
+        pthread_mutex_unlock(&s->lock);
+        return;
+    }
+
+    /* 1. Fast path: cached. */
+    cache_entry_t *e = index_find(cache, req->key);
+    if (e) {
+        e->reference_bit = 1;
+        cache->hits++;
+        output_event(ev, "HIT req=%zu client=%d key=%s",
+                     ev->req_seq, ev->client_id, req->key);
+        pthread_mutex_unlock(&s->lock);
+        /* glibc mutexes are not fair: a thread doing back-to-back hits can
+         * re-lock before a blocked thread wakes. Yielding here lets threads
+         * waiting for the lock (e.g. a miss about to start its fetch) run. */
+        sched_yield();
+        return;
+    }
+
+    /* 2. Coalesced path: someone is already fetching this key. */
+    inflight_t *rec = inflight_find(s, req->key);
+    if (rec) {
+        output_event(ev, "COALESCED_WAIT req=%zu client=%d key=%s",
+                     ev->req_seq, ev->client_id, req->key);
+        rec->refs++;
+        inflight_wait(s, rec);
+
+        if (s->shutdown) {
+            output_event(ev, "ABORT req=%zu client=%d key=%s",
+                         ev->req_seq, ev->client_id, req->key);
+        } else if (rec->state == FETCH_SUCCESS) {
+            cache->coalesced_hits++;
+            e = index_find(cache, req->key);    /* may have been evicted */
+            if (e)
+                e->reference_bit = 1;
+            output_event(ev, "COALESCED_HIT req=%zu client=%d key=%s",
+                         ev->req_seq, ev->client_id, req->key);
+        } else {
+            output_event(ev, "COALESCED_FAIL req=%zu client=%d key=%s",
+                         ev->req_seq, ev->client_id, req->key);
+        }
+        inflight_release(rec);
+        pthread_mutex_unlock(&s->lock);
+        return;
+    }
+
+    /* 3. Fetcher path: register in flight before the lock is ever released. */
+    cache->misses++;
+    output_event(ev, "MISS req=%zu client=%d key=%s",
+                 ev->req_seq, ev->client_id, req->key);
+
+    rec = calloc(1, sizeof(*rec));
+    if (!rec || pthread_cond_init(&rec->done_cv, NULL) != 0) {
+        /* Could not publish a usable record: give up without fetching. */
+        free(rec);
+        output_event(ev, "ABORT req=%zu client=%d key=%s",
+                     ev->req_seq, ev->client_id, req->key);
+        pthread_mutex_unlock(&s->lock);
+        return;
+    }
+    memcpy(rec->key, req->key, KEY_BUF);
+    rec->state = FETCH_ACTIVE;
+    rec->refs = 1;
+    rec->next = s->inflight;
+    s->inflight = rec;
+
+    /* Wait for a fetch slot. cond_wait drops the lock, so fetchers that
+     * hold slots can come back in and release them (no hold-and-wait). */
+    while (s->active_fetches >= cache->max_fetches && !s->shutdown)
+        pthread_cond_wait(&s->throttle_cv, &s->lock);
+
+    if (s->shutdown) {
+        inflight_finish(s, rec, FETCH_ABORTED);
+        output_event(ev, "ABORT req=%zu client=%d key=%s",
+                     ev->req_seq, ev->client_id, req->key);
+        inflight_release(rec);
+        pthread_mutex_unlock(&s->lock);
+        return;
+    }
+
+    s->active_fetches++;
+    cache->fetches++;
+    if (s->active_fetches > cache->peak_fetches)
+        cache->peak_fetches = s->active_fetches;
+    output_event(ev, "FETCH_START req=%zu client=%d key=%s active=%zu/%zu",
+                 ev->req_seq, ev->client_id, req->key,
+                 s->active_fetches, cache->max_fetches);
+    pthread_mutex_unlock(&s->lock);
+
+    size_t fetched_size = 0;
+    int rc = backing_fetch(req->key, &fetched_size);   /* lock NOT held */
+
+    pthread_mutex_lock(&s->lock);
+    s->active_fetches--;
+    pthread_cond_signal(&s->throttle_cv);
+
+    fetch_state_t outcome;
+    if (s->shutdown) {
+        outcome = FETCH_ABORTED;
+        output_event(ev, "ABORT req=%zu client=%d key=%s",
+                     ev->req_seq, ev->client_id, req->key);
+    } else if (rc != 0) {
+        cache->fetch_fails++;
+        outcome = FETCH_FAILED;
+        output_event(ev, "FETCH_FAIL req=%zu client=%d key=%s",
+                     ev->req_seq, ev->client_id, req->key);
+    } else {
+        output_event(ev, "FETCH_DONE req=%zu client=%d key=%s size=%zu",
+                     ev->req_seq, ev->client_id, req->key, fetched_size);
+        if (fetched_size == 0 || fetched_size > cache->pool.size - HEADER_SIZE) {
+            cache->rejects++;
+            outcome = FETCH_REJECTED;
+            output_event(ev, "REJECT req=%zu client=%d key=%s size=%zu",
+                         ev->req_seq, ev->client_id, req->key, fetched_size);
+        } else if (allocate_and_insert(cache, req, fetched_size, ev) == 0) {
+            outcome = FETCH_SUCCESS;
+        } else {
+            outcome = FETCH_FAILED;     /* unreachable for a size that fits */
+        }
+    }
+
+    inflight_finish(s, rec, outcome);
+    inflight_release(rec);
+    pthread_mutex_unlock(&s->lock);
 }
 
 /* ---------- Student work: PUT request handler ---------- */
 
 void handle_put(cache_t *cache, request_t *req, event_context_t *ev) {
-    /* TODO: Under your cache lock, if an in-flight fetch for req->key is
-     * currently active, wait for it to finish (or for shutdown) before
-     * mutating the key. If shutting down, emit ABORT and return.
-     * Otherwise emit PUT, reject sizes > pool.size - HEADER_SIZE (emit
-     * REJECT and increment rejects before touching any existing entry),
-     * handle UPDATE if index_find locates an existing entry (emit UPDATE,
-     * subtract occupancy, unlink from index and policy list, pool_free),
-     * and call allocate_and_insert(cache, req, req->size, ev). */
-    (void)cache;
-    (void)req;
-    (void)ev;
-    (void)allocate_and_insert;
-    UNFINISHED("handle_put");
+    cache_sync_t *s = cache->sync;
+    pthread_mutex_lock(&s->lock);
+
+    /* Wait out any active fetch for this key. Recheck after each wait:
+     * a new fetch for the same key may have started meanwhile. */
+    for (;;) {
+        if (s->shutdown) {
+            output_event(ev, "ABORT req=%zu client=%d key=%s",
+                         ev->req_seq, ev->client_id, req->key);
+            pthread_mutex_unlock(&s->lock);
+            return;
+        }
+        inflight_t *rec = inflight_find(s, req->key);
+        if (!rec)
+            break;
+        rec->refs++;
+        inflight_wait(s, rec);
+        inflight_release(rec);          /* never touch rec after this */
+    }
+
+    output_event(ev, "PUT req=%zu client=%d key=%s size=%zu",
+                 ev->req_seq, ev->client_id, req->key, req->size);
+
+    if (req->size > cache->pool.size - HEADER_SIZE) {
+        cache->rejects++;
+        output_event(ev, "REJECT req=%zu client=%d key=%s size=%zu",
+                     ev->req_seq, ev->client_id, req->key, req->size);
+        pthread_mutex_unlock(&s->lock);
+        return;
+    }
+
+    cache_entry_t *old = index_find(cache, req->key);
+    if (old) {
+        output_event(ev, "UPDATE req=%zu client=%d key=%s old_size=%zu new_size=%zu",
+                     ev->req_seq, ev->client_id, req->key,
+                     old->requested_size, req->size);
+        index_remove(cache, old);
+        policy_remove(cache, old);
+        cache->occupancy -= old->requested_size;
+        pool_free(&cache->pool, old->payload, ev);
+    }
+
+    allocate_and_insert(cache, req, req->size, ev);
+    pthread_mutex_unlock(&s->lock);
 }
