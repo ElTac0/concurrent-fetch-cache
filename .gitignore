@@ -1,0 +1,14 @@
+# Build outputs
+cachelab
+*.o
+a.out
+
+# Python
+__pycache__/
+
+# Editor / OS junk
+.vscode/
+.idea/
+.DS_Store
+*.swp
+vgcore.*
